@@ -1,0 +1,54 @@
+body {
+    background-color: #f4f6f9;
+    min-height: 100vh;
+}
+
+.kpi-card {
+    border: none;
+    border-radius: 12px;
+}
+
+.kpi-primary {
+    background: linear-gradient(135deg, #0d6efd 0%, #084298 100%);
+    color: #fff;
+}
+
+.kpi-primary .kpi-label {
+    color: rgba(255, 255, 255, 0.85);
+    font-size: 0.85rem;
+    letter-spacing: 0.05em;
+    margin-bottom: 0.5rem;
+}
+
+.kpi-value {
+    font-size: 3rem;
+    font-weight: 700;
+    margin: 0;
+}
+
+.kpi-label {
+    font-size: 0.85rem;
+    letter-spacing: 0.05em;
+    margin-bottom: 0.5rem;
+}
+
+.card-title {
+    font-weight: 600;
+}
+
+.operator-table thead th {
+    font-size: 0.85rem;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: #6c757d;
+}
+
+.operator-table .operator-count {
+    font-size: 1.25rem;
+    color: #0d6efd;
+}
+
+.operator-table tfoot th,
+.operator-table tfoot td {
+    font-size: 1.1rem;
+}

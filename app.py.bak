@@ -1,0 +1,220 @@
+import logging
+import sys
+import threading
+from datetime import datetime
+from pathlib import Path
+
+ROOT_DIR = Path(__file__).resolve().parent
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+
+from flask import Flask, jsonify, render_template
+
+from config import (
+    AUTO_REFRESH_ENABLED,
+    FETCH_MODE,
+    FETCH_MODE_LABEL,
+    MONITORED_MAILBOX,
+    REFRESH_INTERVAL_SECONDS,
+    SCAN_ON_STARTUP,
+)
+from email_service import MailStats, fetch_mail_stats
+from storage import get_latest_stats, init_db, save_stats
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+)
+logger = logging.getLogger(__name__)
+
+app = Flask(__name__)
+
+_cache_lock = threading.Lock()
+_cached_stats: MailStats | None = None
+_sync_in_progress = False
+
+
+def credentials_configured() -> bool:
+    from config import IMAP_PASSWORD
+
+    return bool(MONITORED_MAILBOX and IMAP_PASSWORD)
+
+
+def _with_syncing_flag(stats: MailStats) -> MailStats:
+    return MailStats(
+        total_emails=stats.total_emails,
+        sim_deactivation_emails=stats.sim_deactivation_emails,
+        other_emails=stats.other_emails,
+        last_synced_at=stats.last_synced_at,
+        fetch_mode=stats.fetch_mode,
+        error=stats.error,
+        syncing=True,
+    )
+
+
+def load_cached_stats() -> MailStats | None:
+    global _cached_stats
+
+    with _cache_lock:
+        if _cached_stats is not None:
+            return _cached_stats
+
+    stored = get_latest_stats()
+    if stored is None:
+        return None
+
+    with _cache_lock:
+        _cached_stats = stored
+    return stored
+
+
+def get_stats() -> MailStats:
+    stats = load_cached_stats()
+    if stats is not None:
+        with _cache_lock:
+            if _sync_in_progress:
+                return _with_syncing_flag(stats)
+        return stats
+
+    if credentials_configured():
+        return MailStats(
+            total_emails=0,
+            sim_deactivation_emails=0,
+            other_emails=0,
+            last_synced_at=datetime.now(),
+            fetch_mode=FETCH_MODE,
+            syncing=_sync_in_progress,
+        )
+
+    return MailStats(
+        total_emails=0,
+        sim_deactivation_emails=0,
+        other_emails=0,
+        last_synced_at=datetime.now(),
+        fetch_mode=FETCH_MODE,
+        error="Mailbox not configured. Set MONITORED_MAILBOX and IMAP_PASSWORD in .env",
+    )
+
+
+def refresh_stats() -> MailStats:
+    global _cached_stats, _sync_in_progress
+
+    with _cache_lock:
+        if _sync_in_progress:
+            if _cached_stats is not None:
+                return _with_syncing_flag(_cached_stats)
+            return MailStats(
+                total_emails=0,
+                sim_deactivation_emails=0,
+                other_emails=0,
+                last_synced_at=datetime.now(),
+                fetch_mode=FETCH_MODE,
+                syncing=True,
+            )
+        _sync_in_progress = True
+
+    try:
+        stats = fetch_mail_stats()
+        save_stats(stats)
+        with _cache_lock:
+            _cached_stats = stats
+        logger.info(
+            "Mail sync complete: total=%s sim_deactivation=%s",
+            stats.total_emails,
+            stats.sim_deactivation_emails,
+        )
+        return stats
+    finally:
+        with _cache_lock:
+            _sync_in_progress = False
+
+
+def refresh_stats_async() -> bool:
+    with _cache_lock:
+        if _sync_in_progress:
+            return False
+
+    threading.Thread(target=refresh_stats, daemon=True).start()
+    return True
+
+
+def background_refresh_loop() -> None:
+    threading.Event().wait(REFRESH_INTERVAL_SECONDS)
+    while True:
+        try:
+            refresh_stats()
+        except Exception:
+            logger.exception("Background refresh failed")
+        threading.Event().wait(REFRESH_INTERVAL_SECONDS)
+
+
+@app.route("/")
+def dashboard():
+    stats = get_stats()
+    return render_template(
+        "dashboard.html",
+        stats=stats,
+        refresh_interval=REFRESH_INTERVAL_SECONDS,
+        auto_refresh_enabled=AUTO_REFRESH_ENABLED,
+        monitored_mailbox=MONITORED_MAILBOX or "Not configured",
+        fetch_mode=FETCH_MODE,
+        fetch_mode_label=FETCH_MODE_LABEL,
+    )
+
+
+@app.route("/api/stats")
+def api_stats():
+    return jsonify(get_stats().as_dict)
+
+
+@app.route("/api/refresh", methods=["POST"])
+def api_refresh():
+    started = refresh_stats_async()
+    stats = get_stats()
+    payload = stats.as_dict
+    if started or stats.syncing:
+        payload["syncing"] = True
+        payload["message"] = "Mailbox scan started. Counts will update shortly."
+    return jsonify(payload)
+
+
+def format_sync_time(value: datetime) -> str:
+    return value.strftime("%d %b %Y, %I:%M %p")
+
+
+app.jinja_env.filters["format_sync_time"] = format_sync_time
+
+
+def create_app() -> Flask:
+    init_db()
+    return app
+
+
+def start_background_sync() -> None:
+    if not credentials_configured():
+        return
+
+    if SCAN_ON_STARTUP and get_latest_stats() is None:
+        logger.info("No saved counts found. Running initial mailbox scan.")
+        refresh_stats_async()
+    elif SCAN_ON_STARTUP:
+        logger.info("Using saved counts from database. Click Refresh Now to rescan.")
+    else:
+        logger.info("Startup scan disabled. Click Refresh Now to load counts.")
+
+    if AUTO_REFRESH_ENABLED:
+        logger.info(
+            "Auto refresh enabled every %s seconds.",
+            REFRESH_INTERVAL_SECONDS,
+        )
+        threading.Thread(target=background_refresh_loop, daemon=True).start()
+    else:
+        logger.info("Auto refresh disabled. Use Refresh Now on the dashboard.")
+
+
+if __name__ == "__main__":
+    from config import FLASK_DEBUG, FLASK_HOST, FLASK_PORT
+
+    init_db()
+    start_background_sync()
+    app.run(host=FLASK_HOST, port=FLASK_PORT, debug=FLASK_DEBUG)
